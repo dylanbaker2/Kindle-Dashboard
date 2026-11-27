@@ -12,10 +12,11 @@ LOG="$DIR/dash.log"
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 
 show() {
-    if [ -x /usr/sbin/eips ]; then
-        /usr/sbin/eips -f -g "$1" >/dev/null 2>&1 && return
+    if [ -x /mnt/us/libkh/bin/fbink ]; then
+        /mnt/us/libkh/bin/fbink -q -f -c -g file="$1" >>"$LOG" 2>&1 && return
+        log "fbink failed ($?), trying eips"
     fi
-    /mnt/us/libkh/bin/fbink -q -f -g file="$1" >/dev/null 2>&1
+    /usr/sbin/eips -f -g "$1" >>"$LOG" 2>&1 || log "eips failed ($?)"
 }
 
 message() {
@@ -30,15 +31,28 @@ wait_for_wifi() {
         sleep 1
         i=$((i + 1))
     done
-    return 1
+    log "wifi not reported CONNECTED (state: $(lipc-get-prop com.lab126.wifid cmState 2>&1)), trying anyway"
+    return 0
 }
 
 fetch() {
     rm -f "$TMP"
-    curl -fsS --max-time 60 -o "$TMP" "$DASH_URL" 2>>"$LOG" ||
-        curl -fsS -k --max-time 60 -o "$TMP" "$DASH_URL" 2>>"$LOG"
-    # only accept it if it really is a PNG
-    [ -s "$TMP" ] && [ "$(head -c 4 "$TMP" | tail -c 3)" = "PNG" ] && mv "$TMP" "$IMG"
+    curl -fsS -L --max-time 60 -o "$TMP" "$DASH_URL" 2>>"$LOG"
+    rc=$?
+    if [ $rc -ne 0 ]; then
+        log "curl failed ($rc), retrying without certificate check"
+        curl -fsS -L -k --max-time 60 -o "$TMP" "$DASH_URL" 2>>"$LOG"
+        rc=$?
+    fi
+    if [ $rc -ne 0 ] && command -v wget >/dev/null 2>&1; then
+        log "curl failed ($rc), trying wget"
+        wget -q -O "$TMP" "$DASH_URL" 2>>"$LOG"
+        rc=$?
+    fi
+    size=$(wc -c < "$TMP" 2>/dev/null || echo 0)
+    magic=$(dd if="$TMP" bs=1 skip=1 count=3 2>/dev/null)
+    log "download rc=$rc size=$size magic=$magic"
+    [ "$size" -gt 1000 ] && [ "$magic" = "PNG" ] && mv "$TMP" "$IMG"
 }
 
 cleanup() {
@@ -71,7 +85,9 @@ stop lab126_gui >/dev/null 2>&1 || /etc/init.d/framework stop >/dev/null 2>&1
 sleep 2
 
 [ -s "$IMG" ] && show "$IMG" || message "Loading dashboard..."
-first=1
+log "wifi state at start: $(lipc-get-prop com.lab126.wifid cmState 2>&1)"
+sleep 2
+watch_input   # tapping exits straight away, even while loading
 
 while true; do
     if wait_for_wifi && fetch; then
@@ -79,12 +95,6 @@ while true; do
         log "updated"
     else
         log "update failed (wifi: $(lipc-get-prop com.lab126.wifid cmState 2>/dev/null))"
-    fi
-
-    if [ $first -eq 1 ]; then
-        sleep 2
-        watch_input
-        first=0
     fi
 
     # wait for the next refresh, checking for a tap every few seconds
