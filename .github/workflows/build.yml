@@ -37,8 +37,13 @@ jobs:
           mkdir -p site
           python generate.py "site/${IMAGE_NAME:-dashboard}.png"
           echo "Nothing to see here." > site/index.html
+          # checks without revealing the secret: length and fingerprint of the file name
+          printf '%s' "$IMAGE_NAME" | wc -c
+          printf '%s' "$IMAGE_NAME" | sha256sum
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
-      - uses: actions/deploy-pages@v4
+      - id: deployment
+        uses: actions/deploy-pages@v4
+      - run: echo "Published to ${{ steps.deployment.outputs.page_url }}"
