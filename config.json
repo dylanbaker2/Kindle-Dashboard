@@ -1,0 +1,32 @@
+{
+  "screen": {
+    "width": 1072,
+    "height": 1448,
+    "rotate": 90
+  },
+  "timezone": "Europe/London",
+  "location": {
+    "name": "Sheffield",
+    "latitude": 53.3811,
+    "longitude": -1.4701
+  },
+  "calendar_days": 7,
+  "max_events": 12,
+  "bins": [
+    {
+      "name": "Black bin",
+      "first_date": "2026-12-01",
+      "every_weeks": 2
+    },
+    {
+      "name": "Blue bin",
+      "first_date": "2026-12-08",
+      "every_weeks": 4
+    },
+    {
+      "name": "Brown bin",
+      "first_date": "2026-12-22",
+      "every_weeks": 4
+    }
+  ]
+}

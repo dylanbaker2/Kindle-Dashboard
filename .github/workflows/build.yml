@@ -1,0 +1,44 @@
+name: Build dashboard
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # every 15 minutes (GitHub may run a few minutes late)
+  workflow_dispatch:          # lets you run it by hand from the Actions tab
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Render image
+        env:
+          CALENDAR_URLS: ${{ secrets.CALENDAR_URLS }}
+          IMAGE_NAME: ${{ secrets.IMAGE_NAME }}
+          BIN_ADDRESS: ${{ secrets.BIN_ADDRESS }}
+        run: |
+          mkdir -p site
+          python generate.py "site/${IMAGE_NAME:-dashboard}.png"
+          echo "Nothing to see here." > site/index.html
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - uses: actions/deploy-pages@v4

@@ -1,0 +1,4 @@
+__pycache__/
+*.png
+site/
+kindle/dashboard/config.sh
