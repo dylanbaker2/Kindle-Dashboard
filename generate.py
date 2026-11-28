@@ -1,4 +1,5 @@
-"""Builds the Kindle dashboard image (calendar, bins, weather, date).
+"""Builds the Kindle dashboard image (calendar, bins, weather, date, word of the day,
+on this day, moon phase) and, overnight, NASA's Astronomy Picture of the Day.
 
 Settings live in config.json. Calendar links come from the CALENDAR_URLS
 environment variable (one or more iCloud/ICS links, separated by commas)
@@ -6,6 +7,8 @@ so they never have to be stored in the code.
 
 Usage:  python generate.py [output.png]
         DEMO=1 python generate.py   -> uses made-up events (for previews)
+        FORCE_NIGHT=1 / FORCE_DAY=1 -> pick the night or day screen
+        NOW=2026-11-28T08:15        -> pretend it's a set time
 """
 
 import json
@@ -13,11 +16,12 @@ import math
 import os
 import sys
 from datetime import date, datetime, time, timedelta
+from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 ROOT = Path(__file__).parent
 CONFIG = json.loads((ROOT / "config.json").read_text())
@@ -29,8 +33,16 @@ S = H / 1072  # scale factor so the layout works on any Kindle screen
 BLACK, DARK, MID, LIGHT, WHITE = 0, 60, 120, 215, 255
 
 
-def font(weight, size):
-    return ImageFont.truetype(str(ROOT / "fonts" / f"Inter-{weight}.otf"), round(size * S))
+_fonts = {}
+
+
+def font(family, weight, size):
+    """Inter for body text, Big Shoulders for big numbers and headings, JetBrains Mono for labels."""
+    key = (family, weight, round(size * S))
+    if key not in _fonts:
+        ext = "otf" if family == "Inter" else "ttf"
+        _fonts[key] = ImageFont.truetype(str(ROOT / "fonts" / f"{family}-{weight}.{ext}"), key[2])
+    return _fonts[key]
 
 
 # ---------------------------------------------------------------- weather
@@ -249,17 +261,111 @@ def next_bins(today):
     return out
 
 
+# ------------------------------------------------------------ extras
+
+UA = {"User-Agent": "Kindle-Dashboard (github.com/dylanbaker2/Kindle-Dashboard)"}
+
+
+def word_of_the_day(today):
+    words = json.loads((ROOT / "words.json").read_text())
+    return words[today.toordinal() % len(words)]
+
+
+def on_this_day(today):
+    """A short 'on this day' event from Wikipedia's featured list."""
+    if os.environ.get("DEMO"):
+        return {"year": 1964, "text": "NASA launched Mariner 4, which sent back the first close-up photos of Mars."}
+    events, last_err = [], None
+    for base in ("https://api.wikimedia.org/feed/v1/wikipedia/en", "https://en.wikipedia.org/api/rest_v1/feed"):
+        try:
+            r = requests.get(f"{base}/onthisday/selected/{today:%m}/{today:%d}", headers=UA, timeout=20)
+            r.raise_for_status()
+            events = [e for e in r.json().get("selected", []) if e.get("text") and e.get("year")]
+            break
+        except Exception as exc:
+            last_err = exc
+    else:
+        raise last_err
+    if not events:
+        return None
+    short = [e for e in events if len(e["text"]) <= 110] or events
+    pick = short[today.toordinal() % len(short)]  # same pick all day
+    return {"year": pick["year"], "text": pick["text"].strip()}
+
+
+def quote_of_the_day():
+    if os.environ.get("DEMO"):
+        return {"q": "The important thing is not to stop questioning.", "a": "Albert Einstein"}
+    r = requests.get("https://zenquotes.io/api/today", headers=UA, timeout=20)
+    r.raise_for_status()
+    q = r.json()[0]
+    return {"q": q["q"].strip(), "a": q["a"].strip()}
+
+
+def apod():
+    """NASA's Astronomy Picture of the Day as a greyscale image, plus its title and credit."""
+    if os.environ.get("APOD_FILE"):  # offline previews
+        return Image.open(os.environ["APOD_FILE"]), "Preview picture", "NASA"
+    key = os.environ.get("NASA_API_KEY") or "DEMO_KEY"
+    r = requests.get("https://api.nasa.gov/planetary/apod", params={"api_key": key, "thumbs": "true"}, timeout=30)
+    r.raise_for_status()
+    info = r.json()
+    url = info.get("url") if info.get("media_type") == "image" else info.get("thumbnail_url")
+    if not url:
+        raise ValueError("no picture today (probably a video without a thumbnail)")
+    img = requests.get(url, headers=UA, timeout=60)
+    img.raise_for_status()
+    credit = " ".join((info.get("copyright") or "NASA").split())
+    return Image.open(BytesIO(img.content)), info.get("title", "").strip(), credit
+
+
+SYNODIC = 29.530588853
+NEW_MOON = datetime(2000, 1, 6, 18, 14, tzinfo=ZoneInfo("UTC"))
+
+
+def moon(now):
+    """Moon phase name, fraction lit, and whether it's waxing."""
+    age = ((now - NEW_MOON).total_seconds() / 86400) % SYNODIC
+    lit = (1 - math.cos(2 * math.pi * age / SYNODIC)) / 2
+    names = ["New moon", "Waxing crescent", "First quarter", "Waxing gibbous",
+             "Full moon", "Waning gibbous", "Last quarter", "Waning crescent"]
+    name = names[int((age / SYNODIC) * 8 + 0.5) % 8]
+    return name, lit, age < SYNODIC / 2
+
+
+def draw_moon(d, cx, cy, r, lit, waxing, light=WHITE, dark=58, outline=WHITE):
+    """Moon with the right amount lit: waxing is lit on the right (UK view)."""
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=dark)
+    k = 1 - 2 * lit  # terminator position: 1 = new, -1 = full
+    for i in range(int(-r), int(r) + 1):
+        w = math.sqrt(max(r * r - i * i, 0))
+        if waxing:
+            x0, x1 = cx + k * w, cx + w
+        else:
+            x0, x1 = cx - w, cx - k * w
+        if x1 > x0:
+            d.line([x0, cy + i, x1, cy + i], fill=light)
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], outline=outline, width=max(2, round(r / 12)))
+
+
+def is_night(now):
+    n = CONFIG.get("night")
+    if not n or os.environ.get("FORCE_DAY"):
+        return False
+    if os.environ.get("FORCE_NIGHT"):
+        return True
+    start, end = (time.fromisoformat(n[k]) for k in ("start", "end"))
+    t = now.time()
+    return t >= start or t < end if start > end else start <= t < end
+
+
 # ------------------------------------------------------------------ draw
 
 BIN_SHADES = {"black": BLACK, "blue": 150, "brown": 85, "green": 190, "grey": 120, "gray": 120}
 
 
-def day_label(d, today):
-    if d == today:
-        return "Today"
-    if d == today + timedelta(days=1):
-        return "Tomorrow"
-    return d.strftime("%a %-d %b")
+def px(v):
+    return round(v * S)
 
 
 def fit(d, text, f, max_w):
@@ -270,8 +376,50 @@ def fit(d, text, f, max_w):
     return text.rstrip() + "…"
 
 
-def centred(d, cx, y, text, f, fill):
-    d.text((cx - d.textlength(text, font=f) / 2, y), text, font=f, fill=fill)
+def fit_size(d, text, family, weight, size, max_w, smallest=20):
+    """Largest font size (up to `size`) at which `text` fits in max_w."""
+    while size > smallest and d.textlength(text, font=font(family, weight, size)) > max_w:
+        size -= 2
+    return font(family, weight, size)
+
+
+def wrap(d, text, f, max_w, max_lines):
+    words, lines, cur = text.split(), [], ""
+    for w in words:
+        test = (cur + " " + w).strip()
+        if d.textlength(test, font=f) <= max_w or not cur:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+        lines[-1] = fit(d, lines[-1] + " …", f, max_w) if not lines[-1].endswith("…") else lines[-1]
+        if not lines[-1].endswith("…"):
+            lines[-1] = fit(d, lines[-1], f, d.textlength(lines[-1], font=f) - 1)
+    return lines
+
+
+def tracked_width(d, text, f, track):
+    return sum(d.textlength(c, font=f) for c in text) + track * max(len(text) - 1, 0)
+
+
+def tracked(d, x, y, text, f, fill, track=0.15, anchor="l"):
+    """Text with letter spacing (track is a fraction of the font size), on a baseline."""
+    t = track * f.size
+    if anchor == "r":
+        x -= tracked_width(d, text, f, t)
+    elif anchor == "m":
+        x -= tracked_width(d, text, f, t) / 2
+    for c in text:
+        d.text((x, y), c, font=f, fill=fill, anchor="ls")
+        x += d.textlength(c, font=f) + t
+
+
+def text(d, x, y, s, f, fill, anchor="ls"):
+    d.text((x, y), s, font=f, fill=fill, anchor=anchor)
 
 
 def bin_glyph(d, cx, cy, h, shade, outline):
@@ -286,182 +434,347 @@ def bin_glyph(d, cx, cy, h, shade, outline):
     d.ellipse([cx + w * 0.3 - r, cy + h * 0.42 - r, cx + w * 0.3 + r, cy + h * 0.42 + r], fill=WHITE, outline=outline, width=lw)
 
 
-def drop(d, x, y, size, fill):
-    d.polygon([(x, y), (x - size * 0.42, y + size * 0.6), (x + size * 0.42, y + size * 0.6)], fill=fill)
-    r = size * 0.42
-    d.ellipse([x - r, y + size * 0.6 - r, x + r, y + size * 0.6 + r], fill=fill)
-
-
 def greeting(now):
     h = now.hour
-    return "Good morning" if 5 <= h < 12 else "Good afternoon" if h < 18 else "Good evening"
+    return "Good morning" if 5 <= h < 12 else "Good afternoon" if 12 <= h < 18 else "Good evening"
 
 
-def render(out_path):
-    now = datetime.now(TZ)
-    today = now.date()
-    img = Image.new("L", (W, H), WHITE)
-    d = ImageDraw.Draw(img)
-    P = round(56 * S)
-    PANEL = round(540 * S)
+def rain_outlook(weather, now):
+    """Condition label plus a hint like 'clearing by 2pm' or 'rain from 6pm'."""
+    cur = weather["current"]
+    label, kind = WMO.get(cur["weather_code"], ("", "cloud"))
+    times = weather["hourly"]["time"]
+    codes = weather["hourly"]["weather_code"]
+    probs = weather["hourly"]["precipitation_probability"]
+    start = next((i for i, t in enumerate(times) if datetime.fromisoformat(t).replace(tzinfo=TZ) >= now.replace(minute=0, second=0, microsecond=0)), 0)
+    nxt = list(range(start, min(start + 12, len(times))))
 
-    weather = None
-    try:
-        weather = get_weather()
-    except Exception as exc:
-        print("weather failed:", exc, file=sys.stderr)
+    def wet(i):
+        return WMO.get(codes[i], ("", ""))[1] in ("rain", "snow", "storm") or (probs[i] or 0) >= 60
 
-    # ================= left panel: date + weather, white on black
+    def hour(i):
+        return datetime.fromisoformat(times[i]).strftime("%-I%p").lower()
+
+    if kind in ("rain", "snow", "storm"):
+        dry = next((i for i in nxt[1:] if not wet(i)), None)
+        hint = f"clearing by {hour(dry)}" if dry else "all day"
+    else:
+        rain = next((i for i in nxt[1:] if wet(i)), None)
+        hint = f"rain from {hour(rain)}" if rain else ("staying dry" if probs[nxt[0]] is not None else "")
+    return (f"{label}, {hint}" if hint else label), [probs[i] or 0 for i in nxt], [times[i] for i in nxt]
+
+
+def left_panel(d, now, weather):
+    PANEL = px(540)
+    P = px(52)
     d.rectangle([0, 0, PANEL, H], fill=BLACK)
-    y = P
-    d.text((P, y), greeting(now).upper(), font=font("SemiBold", 26), fill=150)
-    d.text((P - 4 * S, y + 34 * S), now.strftime("%A"), font=font("Bold", 104), fill=WHITE)
-    d.text((P, y + 160 * S), now.strftime("%-d %B"), font=font("Medium", 46), fill=200)
-    y += round(260 * S)
-    d.line([P, y, PANEL - P, y], fill=90, width=2)
-    y += round(36 * S)
+    inner = PANEL - 2 * P
+    mono_b = lambda s: font("JetBrainsMono", "Bold", s)
+    mono = lambda s: font("JetBrainsMono", "Medium", s)
 
-    if weather:
+    tracked(d, P, px(68), f"{greeting(now).upper()} · WK {now.isocalendar().week}", mono_b(20), 150, 0.2)
+    day = now.strftime("%A").upper()
+    text(d, P - px(3), px(166), day, fit_size(d, day, "BigShoulders", "Black", 104, inner), WHITE)
+    text(d, P, px(216), now.strftime("%-d %B %Y").upper(), font("BigShoulders", "SemiBold", 46), 205)
+    for x in range(P, PANEL - P, px(16)):  # dashed rule
+        d.line([x, px(244), min(x + px(10), PANEL - P), px(244)], fill=102, width=px(2))
+
+    if not weather:
+        text(d, P, px(320), "Weather unavailable", font("Inter", "Medium", 34), 150)
+    else:
         cur, daily = weather["current"], weather["daily"]
-        label, kind = WMO.get(cur["weather_code"], ("", "cloud"))
-        draw_icon(d, kind, P + 80 * S, y + 90 * S, 150 * S, fill=WHITE, bg=BLACK)
-        d.text((P + 190 * S, y - 8 * S), f"{round(cur['temperature_2m'])}°", font=font("SemiBold", 150), fill=WHITE)
-        y += round(200 * S)
-        d.text((P, y), label, font=font("SemiBold", 38), fill=WHITE)
-        d.text((P, y + 50 * S), f"Feels {round(cur['apparent_temperature'])}° · Wind {round(cur['wind_speed_10m'])} mph",
-               font=font("Regular", 28), fill=180)
-        y += round(120 * S)
+        _, kind = WMO.get(cur["weather_code"], ("", "cloud"))
+        draw_icon(d, kind, P + px(50), px(322), px(108), fill=WHITE, bg=BLACK)
+        stats = [f"H {round(daily['temperature_2m_max'][0])}° / L {round(daily['temperature_2m_min'][0])}°",
+                 f"WIND {round(cur['wind_speed_10m'])} MPH",
+                 f"FEELS {round(cur['apparent_temperature'])}°"]
+        sw = max(d.textlength(s, font=mono(19)) for s in stats)
+        for i, s in enumerate(stats):
+            text(d, PANEL - P, px(300 + 30 * i), s, mono(19), 187, anchor="rs")
+        temp = f"{round(cur['temperature_2m'])}°"
+        tx = P + px(124)
+        text(d, tx, px(378), temp, fit_size(d, temp, "BigShoulders", "ExtraBold", 150, PANEL - P - sw - px(18) - tx, 60), WHITE)
 
-        # three-day outlook in rounded tiles
-        gap = 14 * S
-        tw = (PANEL - 2 * P - 2 * gap) / 3
-        th = 230 * S
+        line, probs, times = rain_outlook(weather, now)
+        f = font("Inter", "SemiBold", 30)
+        text(d, P, px(424), fit(d, line, f, inner), f, WHITE)
+
+        # chance of rain over the next 12 hours
+        tracked(d, P, px(468), "CHANCE OF RAIN · NEXT 12 HRS", mono_b(16), 150, 0.18)
+        top, base = px(484), px(546)
+        n = max(len(probs), 1)
+        gap = px(6)
+        bw = (inner - gap * (n - 1)) / n
+        for i, p in enumerate(probs):
+            x0 = P + i * (bw + gap)
+            h = max(px(4), p / 100 * (base - top))
+            d.rounded_rectangle([x0, base - h, x0 + bw, base], radius=px(4), fill=WHITE if p >= 50 else 136)
+            d.rectangle([x0, base - min(h, px(4)), x0 + bw, base], fill=WHITE if p >= 50 else 136)
+            if i % 3 == 0:
+                text(d, x0 + bw / 2, px(570), datetime.fromisoformat(times[i]).strftime("%H"), mono(15), 150, anchor="ms")
+        d.line([P, base + px(1), PANEL - P, base + px(1)], fill=119, width=px(2))
+
+        # three-day outlook tiles
+        gap = px(12)
+        tw = (inner - 2 * gap) / 3
+        ty, th = px(592), px(178)
         for i in range(1, 4):
             x0 = P + (i - 1) * (tw + gap)
-            d.rounded_rectangle([x0, y, x0 + tw, y + th], radius=round(20 * S), fill=35)
             cx = x0 + tw / 2
-            dd = date.fromisoformat(daily["time"][i])
-            centred(d, cx, y + 16 * S, dd.strftime("%a"), font("SemiBold", 30), WHITE)
+            d.rounded_rectangle([x0, ty, x0 + tw, ty + th], radius=px(18), fill=38)
+            tracked(d, cx, ty + px(36), date.fromisoformat(daily["time"][i]).strftime("%a").upper(), mono_b(18), WHITE, 0.12, "m")
             _, k = WMO.get(daily["weather_code"][i], ("", "cloud"))
-            draw_icon(d, k, cx, y + 100 * S, 74 * S, fill=WHITE, bg=35)
-            centred(d, cx, y + 146 * S, f"{round(daily['temperature_2m_max'][i])}°  {round(daily['temperature_2m_min'][i])}°",
-                    font("SemiBold", 30), WHITE)
-            rain = f"{daily['precipitation_probability_max'][i] or 0}%"
-            rf = font("Regular", 24)
-            rw = d.textlength(rain, font=rf) + 20 * S
-            drop(d, cx - rw / 2 + 6 * S, y + 188 * S, 18 * S, 170)
-            d.text((cx - rw / 2 + 20 * S, y + 186 * S), rain, font=rf, fill=170)
-        # sunrise / sunset
+            draw_icon(d, k, cx, ty + px(80), px(62), fill=WHITE, bg=38)
+            hi = f"{round(daily['temperature_2m_max'][i])}°"
+            lo = f" {round(daily['temperature_2m_min'][i])}°"
+            tf = font("BigShoulders", "ExtraBold", 34)
+            hw, lw = d.textlength(hi, font=tf), d.textlength(lo, font=tf)
+            text(d, cx - (hw + lw) / 2, ty + px(144), hi, tf, WHITE)
+            text(d, cx - (hw + lw) / 2 + hw, ty + px(144), lo, tf, 150)
+            text(d, cx, ty + px(166), f"RAIN {daily['precipitation_probability_max'][i] or 0}%", mono(15), 187, anchor="ms")
+
         sr = datetime.fromisoformat(daily["sunrise"][0]).strftime("%H:%M")
         ss = datetime.fromisoformat(daily["sunset"][0]).strftime("%H:%M")
-        sy = H - P - 30 * S
-        draw_icon(d, "sun", P + 16 * S, sy + 16 * S, 30 * S, fill=150, bg=BLACK)
-        d.text((P + 46 * S, sy), f"Sunrise {sr}   ·   Sunset {ss}", font=font("Medium", 26), fill=150)
-    else:
-        d.text((P, y), "Weather unavailable", font=font("Medium", 34), fill=150)
+        text(d, P, H - px(44), f"↑ {sr}  ↓ {ss}", mono(18), 187)
 
-    # ================= right side
-    X0, X1 = PANEL + P, W - P
-    y = P
+    name, lit, waxing = moon(now)
+    label = f"{name.upper()} {round(lit * 100)}%"
+    lx = PANEL - P - d.textlength(label, font=mono(18))
+    text(d, PANEL - P, H - px(44), label, mono(18), 187, anchor="rs")
+    draw_moon(d, lx - px(26), H - px(50), px(14), lit, waxing)
 
-    # ---- bin card
+
+def bin_card(d, today, X0, X1, y):
     bins = next_bins(today)
-    if bins:
-        first_day = bins[0][0]
-        soon = [n for dd, n in bins if dd == first_day]
-        days = (first_day - today).days
-        urgent = days <= 1
-        bg, fg, sub_fg = (BLACK, WHITE, 190) if urgent else (235, BLACK, DARK)
-        ch = round(150 * S)
-        d.rounded_rectangle([X0, y, X1, y + ch], radius=round(26 * S), fill=bg)
-        # glyph(s)
-        gx = X0 + 64 * S
-        for j, n in enumerate(soon[:2]):
-            shade = BIN_SHADES.get(n.split()[0].lower(), 120)
-            bin_glyph(d, gx + j * 46 * S, y + ch / 2 + 4 * S, 92 * S, shade, WHITE if urgent else BLACK)
-        names = " + ".join(soon)
-        later = [f"{n.replace(' bin', '').lower()} {dd.strftime('%a %-d')}" for dd, n in bins if dd != first_day][:1]
-        then = ("then " + ", ".join(later)) if later else ""
-        if days == 0:
-            title, sub = f"{names} collected today", then.capitalize()
-        elif days == 1:
-            title, sub = f"{names} out tonight", "Collected tomorrow" + (" · " + then if then else "")
-        else:
-            title, sub = f"{names} next", first_day.strftime("%a %-d %b") + (" · " + then if then else "")
-        tx = X0 + (150 + 46 * (len(soon[:2]) - 1)) * S
-        chip_w = 130 * S
-        maxw = X1 - tx - chip_w - 30 * S
-        d.text((tx, y + 30 * S), fit(d, title, font("Bold", 44), maxw), font=font("Bold", 44), fill=fg)
-        d.text((tx, y + 88 * S), fit(d, sub, font("Medium", 28), maxw), font=font("Medium", 28), fill=sub_fg)
-        # countdown chip
-        cx0 = X1 - chip_w - 20 * S
-        d.rounded_rectangle([cx0, y + 20 * S, X1 - 20 * S, y + ch - 20 * S], radius=round(18 * S),
-                            fill=WHITE if urgent else BLACK)
-        cf = WHITE if not urgent else BLACK
-        big = "!" if days == 0 else str(days)
-        centred(d, cx0 + chip_w / 2, y + 22 * S, big, font("Bold", 60), cf)
-        centred(d, cx0 + chip_w / 2, y + 88 * S, "today" if days == 0 else ("day" if days == 1 else "days"), font("SemiBold", 22), cf)
-        y += ch + round(44 * S)
+    if not bins:
+        return y
+    first_day = bins[0][0]
+    soon = [n for dd, n in bins if dd == first_day]
+    days = (first_day - today).days
+    urgent = days <= 1
+    ch = px(150)
+    bw = px(4)
+    block = px(150)
+    bg, fg, sub_fg = (BLACK, WHITE, 190) if urgent else (WHITE, BLACK, 68)
+    d.rounded_rectangle([X0, y, X1, y + ch], radius=px(22), fill=bg, outline=BLACK, width=bw)
+    # countdown block on the right (white when the card itself is black)
+    blk = WHITE if urgent else BLACK
+    d.rounded_rectangle([X1 - block, y, X1, y + ch], radius=px(22), fill=blk)
+    d.rectangle([X1 - block, y, X1 - block + px(24), y + ch], fill=blk)
+    if urgent:
+        d.rounded_rectangle([X1 - block, y, X1, y + ch], radius=px(22), outline=BLACK, width=bw)
+    bc = X1 - block / 2
+    on = BLACK if urgent else WHITE
+    big, small = ("NOW", "TODAY") if days == 0 else (str(days), "DAY" if days == 1 else "DAYS")
+    text(d, bc, y + px(100), big, font("BigShoulders", "Black", 96 if days else 64), on, anchor="ms")
+    tracked(d, bc, y + px(128), small, font("JetBrainsMono", "Bold", 18), on, 0.16, "m")
 
-    # ---- calendar
-    d.text((X0, y), "Coming up", font=font("Bold", 48), fill=BLACK)
-    y += round(78 * S)
-    footer_y = H - P - 30 * S
-    events = []
+    gx = X0 + px(58)
+    for j, n in enumerate(soon[:2]):
+        shade = BIN_SHADES.get(n.split()[0].lower(), 120)
+        bin_glyph(d, gx + j * px(40), y + ch / 2 + px(4), px(80), shade, WHITE if urgent else BLACK)
+    tx = X0 + px(118 + 40 * (len(soon[:2]) - 1))
+    maxw = X1 - block - px(24) - tx
+    later = [f"{n.lower()} on {dd.strftime('%a %-d %b')}" for dd, n in bins if dd != first_day][:1]
+    then = ("then " + later[0]) if later else ""
+    if days == 0:
+        label, sub = "COLLECTION TODAY", "Out by 7am" + (f" · {then}" if then else "")
+    elif days == 1:
+        label, sub = "COLLECTION TOMORROW", "Put it out tonight" + (f" · {then}" if then else "")
+    else:
+        label, sub = f"NEXT COLLECTION · {first_day.strftime('%a %-d %b').upper()}", then.capitalize()
+    tracked(d, tx, y + px(48), label, font("JetBrainsMono", "Bold", 18), sub_fg, 0.16)
+    names = " + ".join(soon).upper()
+    text(d, tx, y + px(102), names, fit_size(d, names, "BigShoulders", "Black", 56, maxw, 30), fg)
+    if sub:
+        f = font("Inter", "Regular", 22)
+        text(d, tx, y + px(132), fit(d, sub, f, maxw), f, sub_fg)
+    return y + ch
+
+
+def calendar_list(d, today, now, X0, X1, y, bottom):
+    mono_b = font("JetBrainsMono", "Bold", 24)
+    events, err = [], None
     try:
         events = get_events(today)
     except Exception as exc:
         print("calendar failed:", exc, file=sys.stderr)
-        d.text((X0, y), "Couldn't load calendar", font=font("Medium", 32), fill=MID)
-    if not events and not os.environ.get("CALENDAR_URLS") and not os.environ.get("DEMO"):
-        d.text((X0, y), "No calendar linked yet", font=font("Medium", 32), fill=MID)
-    elif not events:
-        d.text((X0, y), "Nothing on this week. Enjoy it.", font=font("Medium", 32), fill=MID)
-
-    current, shown = None, 0
-    row_h = round(58 * S)
-    tl_x = X0 + 150 * S  # timeline x
-    for ev in events:
-        need = row_h + (round(70 * S) if ev["day"] != current else 0)
-        if y + need > footer_y - 30 * S or shown >= CONFIG["max_events"]:
-            d.text((tl_x + 34 * S, y), f"+ {len(events) - shown} more this week", font=font("Medium", 28), fill=MID)
+        err = "Couldn't load calendar"
+    text(d, X0, y + px(40), "COMING UP", font("BigShoulders", "Black", 52), BLACK)
+    if events:
+        n = len(events)
+        tracked(d, X1, y + px(40), f"{n} EVENT{'S' if n != 1 else ''} THIS WEEK", font("JetBrainsMono", "Medium", 18), 85, 0.05, "r")
+    y += px(52)
+    d.rectangle([X0, y, X1, y + px(4)], fill=BLACK)
+    y += px(4)
+    if not events:
+        msg = err or ("No calendar linked yet" if not os.environ.get("CALENDAR_URLS") and not os.environ.get("DEMO")
+                      else "Nothing on this week. Enjoy it.")
+        text(d, X0, y + px(56), msg, font("Inter", "Medium", 30), MID)
+        return
+    row = px(66)
+    title_f = font("Inter", "Medium", 28)
+    current = None
+    for i, ev in enumerate(events):
+        last_fits = y + row * 2 <= bottom
+        if not last_fits and i < len(events) - 1 or y + row > bottom or i >= CONFIG["max_events"]:
+            text(d, X0 + px(224), y + px(44), f"+ {len(events) - i} more this week", font("Inter", "Medium", 26), MID)
             break
+        mid = y + row / 2
         if ev["day"] != current:
             current = ev["day"]
-            if shown:
-                y += round(14 * S)
-            lbl = day_label(current, today).upper()
-            pf = font("Bold", 24)
-            pw = d.textlength(lbl, font=pf) + 36 * S
             is_today = current == today
-            d.rounded_rectangle([X0, y, X0 + pw, y + 44 * S], radius=round(22 * S),
-                                fill=BLACK if is_today else WHITE, outline=BLACK, width=3)
-            d.text((X0 + 18 * S, y + 8 * S), lbl, font=pf, fill=WHITE if is_today else BLACK)
-            y += round(62 * S)
-        # time | dot on a timeline | title
-        t = "All day" if ev["all_day"] else ev["start"].strftime("%H:%M")
-        d.text((X0, y + 4 * S), t, font=font("SemiBold", 30 if not ev["all_day"] else 26), fill=BLACK if not ev["all_day"] else DARK)
-        d.line([tl_x, y - 8 * S, tl_x, y + row_h - 4 * S], fill=LIGHT, width=round(4 * S))
-        r = 9 * S
-        happening = (not ev["all_day"] and ev["start"] <= now and (ev["end"] is None or ev["end"] > now))
-        d.ellipse([tl_x - r, y + 22 * S - r, tl_x + r, y + 22 * S + r],
-                  fill=BLACK if (current == today) else WHITE, outline=BLACK, width=3)
+            lbl = "TODAY" if is_today else ("TMRW" if current == today + timedelta(days=1) else current.strftime("%a").upper())
+            pf = font("JetBrainsMono", "Bold", 17)
+            d.rounded_rectangle([X0, mid - px(16), X0 + px(92), mid + px(16)], radius=px(16),
+                                fill=BLACK if is_today else WHITE, outline=BLACK, width=px(2))
+            text(d, X0 + px(46), mid + px(6), lbl, pf, WHITE if is_today else BLACK, anchor="ms")
+        if ev["all_day"]:
+            text(d, X0 + px(116), mid + px(6), "ALL DAY", font("JetBrainsMono", "Bold", 17), DARK)
+        else:
+            text(d, X0 + px(116), mid + px(9), ev["start"].strftime("%H:%M"), mono_b, BLACK)
+        happening = not ev["all_day"] and ev["start"] <= now and (ev["end"] is None or ev["end"] > now)
         title = ev["title"] + ("  · now" if happening else "")
-        d.text((tl_x + 34 * S, y), fit(d, title, font("Medium", 36), X1 - tl_x - 34 * S), font=font("Medium", 36), fill=BLACK)
-        y += row_h
-        shown += 1
+        text(d, X0 + px(224), mid + px(10), fit(d, title, title_f, X1 - X0 - px(224)), title_f, BLACK)
+        y += row
+        d.line([X0, y, X1, y], fill=187, width=1)
 
-    # ---- footer
-    ff = font("Regular", 24)
-    upd = f"Updated {now.strftime('%H:%M')}"
-    uw = d.textlength(upd, font=ff)
-    ux = X1 - uw
-    d.text((ux, footer_y + 2 * S), upd, font=ff, fill=MID)
-    # little refresh arrow
-    r = 11 * S
-    acx, acy = ux - 24 * S, footer_y + 17 * S
-    d.arc([acx - r, acy - r, acx + r, acy + r], 40, 330, fill=MID, width=3)
-    d.polygon([(acx + r * 0.9, acy - r * 0.9), (acx + r * 1.4, acy - r * 0.1), (acx + r * 0.3, acy - r * 0.2)], fill=MID)
+
+def cards(img, d, today, X0, X1, top, bottom):
+    gap = px(20)
+    cw = (X1 - X0 - gap) / 2
+    pad = px(26)
+    label_f = font("JetBrainsMono", "Bold", 16)
+    big_f = font("BigShoulders", "ExtraBold", 50)
+    body_f = font("Inter", "Regular", 20)
+    lh = px(27)
+
+    # word of the day
+    x0, x1 = X0, X0 + cw
+    d.rounded_rectangle([x0, top, x1, bottom], radius=px(22), fill=235)
+    w = word_of_the_day(today)
+    tracked(d, x0 + pad, top + px(42), "WORD OF THE DAY", label_f, 68, 0.16)
+    text(d, x0 + pad, top + px(92), w["word"], fit_size(d, w["word"], "BigShoulders", "ExtraBold", 50, cw - 2 * pad, 26), BLACK)
+    text(d, x0 + pad, top + px(118), w["type"], font("JetBrainsMono", "Medium", 16), 85)
+    for i, ln in enumerate(wrap(d, w["meaning"], body_f, cw - 2 * pad, 2)):
+        text(d, x0 + pad, top + px(150) + i * lh, ln, body_f, BLACK)
+
+    # on this day: hatched card with a black border
+    x0, x1 = X0 + cw + gap, X1
+    box = [round(x0), top, round(x1), bottom]
+    hatch = Image.new("L", (box[2] - box[0], box[3] - box[1]), WHITE)
+    hd = ImageDraw.Draw(hatch)
+    step = px(20)
+    for k in range(-hatch.height, hatch.width, step):
+        hd.line([k, hatch.height, k + hatch.height, 0], fill=238, width=px(10))
+    mask = Image.new("L", hatch.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, hatch.width - 1, hatch.height - 1], radius=px(22), fill=255)
+    img.paste(hatch, (box[0], box[1]), mask)
+    d.rounded_rectangle(box, radius=px(22), outline=BLACK, width=px(3))
+    tracked(d, x0 + pad, top + px(42), "ON THIS DAY", label_f, 68, 0.16)
+    fact = None
+    try:
+        fact = on_this_day(today)
+    except Exception as exc:
+        print("on this day failed:", exc, file=sys.stderr)
+    if fact:
+        text(d, x0 + pad, top + px(92), str(fact["year"]), big_f, BLACK)
+        for i, ln in enumerate(wrap(d, fact["text"], body_f, cw - 2 * pad, 3)):
+            text(d, x0 + pad, top + px(124) + i * lh, ln, body_f, BLACK)
+    else:
+        text(d, x0 + pad, top + px(92), "—", big_f, BLACK)
+        text(d, x0 + pad, top + px(124), "Couldn't load today's fact", body_f, MID)
+
+
+def render_day(now, weather):
+    today = now.date()
+    img = Image.new("L", (W, H), WHITE)
+    d = ImageDraw.Draw(img)
+    left_panel(d, now, weather)
+
+    X0, X1 = px(540 + 56), W - px(56)
+    y = bin_card(d, today, X0, X1, px(48)) + px(28)
+    card_bottom = H - px(68)
+    card_top = card_bottom - px(200)
+    calendar_list(d, today, now, X0, X1, y, card_top - px(24))
+    cards(img, d, today, X0, X1, card_top, card_bottom)
+    tracked(d, X1, H - px(36), f"LAST UPDATED {now:%H:%M}", font("JetBrainsMono", "Medium", 15), 119, 0.05, "r")
+    return img
+
+
+def render_night(now):
+    """After bedtime: NASA's picture of the day, full screen, with the time, moon and a quote."""
+    pic, title, credit = apod()
+    pic = ImageOps.exif_transpose(pic).convert("L")
+    pic = ImageOps.fit(pic, (W, H), Image.LANCZOS)
+    pic = ImageOps.autocontrast(pic, cutoff=1)
+    img = pic.point(lambda v: round(255 * (v / 255) ** 0.85))  # e-ink looks darker, so lift the mids a bit
+
+    # fade to black behind the time at the top
+    fade = Image.new("L", (W, px(230)), 0)
+    fd = ImageDraw.Draw(fade)
+    for yy in range(fade.height):
+        fd.line([0, yy, W, yy], fill=round(235 * (1 - yy / fade.height) ** 1.4))
+    img.paste(0, (0, 0, W, fade.height), fade)
+    d = ImageDraw.Draw(img)
+    P = px(52)
+
+    text(d, P, px(100), now.strftime("%H:%M"), font("BigShoulders", "ExtraBold", 84), WHITE)
+    text(d, P, px(134), now.strftime("%A %-d %B"), font("Inter", "Regular", 24), 205)
+    name, lit, waxing = moon(now)
+    r = px(28)
+    draw_moon(d, W - P - r, px(74), r, lit, waxing)
+    text(d, W - P - 2 * r - px(18), px(72), name, font("Inter", "Bold", 24), WHITE, anchor="rs")
+    text(d, W - P - 2 * r - px(18), px(100), f"{round(lit * 100)}% lit", font("Inter", "Regular", 20), 205, anchor="rs")
+
+    # caption band
+    band = H - px(170)
+    d.rectangle([0, band, W, H], fill=BLACK)
+    d.rectangle([0, band, W, band + px(2)], fill=WHITE)
+    qw = px(470)
+    label_f = font("JetBrainsMono", "Bold", 18)
+    tracked(d, P, H - px(124), "ASTRONOMY PICTURE OF THE DAY", label_f, 205, 0.14)
+    tf = fit_size(d, title or "Today's picture", "BigShoulders", "ExtraBold", 46, W - 2 * P - qw - px(48), 28)
+    text(d, P, H - px(74), fit(d, title or "Today's picture", tf, W - 2 * P - qw - px(48)), tf, WHITE)
+    cf = font("Inter", "Regular", 20)
+    text(d, P, H - px(40), fit(d, f"Image credit: {credit}", cf, W - 2 * P - qw - px(48)), cf, 205)
+
+    q = None
+    try:
+        q = quote_of_the_day()
+    except Exception as exc:
+        print("quote failed:", exc, file=sys.stderr)
+    if q:
+        tracked(d, W - P, H - px(124), "QUOTE", label_f, 205, 0.14, "r")
+        qf = font("Inter", "Regular", 22)
+        lines = wrap(d, f"“{q['q']}”", qf, qw, 2)
+        for i, ln in enumerate(lines):
+            text(d, W - P, H - px(92) + i * px(29), ln, qf, WHITE, anchor="rs")
+        text(d, W - P, H - px(30), q["a"], font("Inter", "Regular", 18), 205, anchor="rs")
+
+    # Kindle shows 16 greys: dither so the photo keeps its detail
+    pal = Image.new("P", (1, 1))
+    pal.putpalette([v for g in range(16) for v in (g * 17,) * 3] + [0] * 3 * 240)
+    return img.convert("RGB").quantize(palette=pal, dither=Image.Dither.FLOYDSTEINBERG).convert("L")
+
+
+def render(out_path):
+    now = datetime.now(TZ)
+    if os.environ.get("NOW"):  # previews at a set time, e.g. NOW=2026-11-28T08:15
+        now = datetime.fromisoformat(os.environ["NOW"]).replace(tzinfo=TZ)
+    img = None
+    if is_night(now):
+        try:
+            img = render_night(now)
+        except Exception as exc:
+            print("night picture failed, showing the dashboard:", exc, file=sys.stderr)
+    if img is None:
+        weather = None
+        try:
+            weather = get_weather()
+        except Exception as exc:
+            print("weather failed:", exc, file=sys.stderr)
+        img = render_day(now, weather)
 
     rot = CONFIG["screen"].get("rotate", 0)
     if rot and not os.environ.get("NO_ROTATE"):

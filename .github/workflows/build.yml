@@ -33,6 +33,7 @@ jobs:
           CALENDAR_URLS: ${{ secrets.CALENDAR_URLS }}
           IMAGE_NAME: ${{ secrets.IMAGE_NAME }}
           BIN_ADDRESS: ${{ secrets.BIN_ADDRESS }}
+          NASA_API_KEY: ${{ secrets.NASA_API_KEY }}
         run: |
           mkdir -p site
           python generate.py "site/${IMAGE_NAME:-dashboard}.png"

@@ -28,5 +28,9 @@
       "first_date": "2026-12-22",
       "every_weeks": 4
     }
-  ]
+  ],
+  "night": {
+    "start": "23:00",
+    "end": "07:00"
+  }
 }
