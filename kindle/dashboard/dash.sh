@@ -18,6 +18,7 @@ DIR="/mnt/us/dashboard"
 : "${TOUCH_FLIP_Y:=0}"
 : "${TOUCH_MAX_X:=0}"   # 0 = same as the screen width
 : "${TOUCH_MAX_Y:=0}"
+: "${TOUCH_DEVICE:=}"   # e.g. /dev/input/event1 to pick the touchscreen by hand
 
 BASE="${DASH_URL%.png}"
 IMG="$DIR/dash.png"
@@ -212,11 +213,32 @@ toggle() {
 
 # ---- touch input
 
-# the input device that reports positions (the touchscreen)
+# the input device that reports positions (the touchscreen): one named like a touchscreen
+# if there is one, otherwise the first that reports absolute positions
 touch_device() {
-    awk '/^H: Handlers=/ { h = $0 }
-         /^B: ABS=/ && $2 != "ABS=0" { if (match(h, /event[0-9]+/)) { print "/dev/input/" substr(h, RSTART, RLENGTH); exit } }' \
-        /proc/bus/input/devices 2>/dev/null
+    [ -n "$TOUCH_DEVICE" ] && { echo "$TOUCH_DEVICE"; return; }
+    awk 'function flush() {
+             if (ev != "" && abs) {
+                 if (first == "") first = ev
+                 if (named == "" && tolower(name) ~ /touch|cyttsp|zforce|pt_mt|elan|synaptics|goodix|icn/) named = ev
+             }
+             name = ""; ev = ""; abs = 0
+         }
+         /^I:/ { flush() }
+         /^N: Name=/ { name = $0 }
+         /^H: Handlers=/ { if (match($0, /event[0-9]+/)) ev = "/dev/input/" substr($0, RSTART, RLENGTH) }
+         /^B: ABS=/ { if ($2 != "ABS=0") abs = 1 }
+         END { flush(); print (named != "" ? named : first) }' /proc/bus/input/devices 2>/dev/null
+}
+
+# one line per input device in the log: event node, name, whether it reports positions
+log_devices() {
+    awk '/^I:/ { if (ev != "") print ev, name, abs; name = ""; ev = ""; abs = "" }
+         /^N: Name=/ { name = substr($0, 9) }
+         /^H: Handlers=/ { if (match($0, /event[0-9]+/)) ev = substr($0, RSTART, RLENGTH) }
+         /^B: ABS=/ { abs = "(" $2 ")" }
+         END { if (ev != "") print ev, name, abs }' /proc/bus/input/devices 2>/dev/null |
+    while read line; do log "input device: $line"; done
 }
 
 # what's under screen point x,y on page p: prints "kind id"
@@ -242,7 +264,7 @@ on_tap() {
     date +%s > "$LAST_TAP"
     case "$page:$1" in
         dash:button) open_checklist || touch "$EXIT_FLAG" ;;
-        dash:*)      touch "$EXIT_FLAG" ;;
+        dash:*)      [ -s "$CL/map.txt" ] || log "no checklist map yet"; touch "$EXIT_FLAG" ;;
         list:task)   toggle "$2" ;;
         list:*)      back_to_dashboard ;;   # "Dashboard" button or empty space
     esac
@@ -263,6 +285,10 @@ read_taps() {
         # one read returns whatever events are waiting (up to 64)
         dd bs=1024 count=1 <&3 2>/dev/null | od_events > "$EV" || break
         lift=0
+        if [ "${dumped:-0}" -lt 4 ]; then
+            dumped=$(( ${dumped:-0} + 1 ))
+            log "touch events (type:code=value): $(awk 'NF >= 8 && $5 != 0 { printf "%s:%s=%s ", $5, $6, $7 + 65536 * $8 }' "$EV")"
+        fi
         while read s1 s2 u1 u2 t c v1 v2; do
             case "$t:$c" in
                 3:53|3:0) x=$v1 ;;                             # ABS_MT_POSITION_X / ABS_X
@@ -292,16 +318,38 @@ cleanup() {
     exit 0
 }
 
+# other input devices (buttons): a key press exits. Touch-related key events
+# (BTN_TOUCH, BTN_TOOL_*, codes 320-335) and positions are ignored, because some
+# touchscreens report those on a second device.
+watch_keys() {
+    dev="$1"
+    if echo ab | od -An -v -tu2 >/dev/null 2>&1; then OD_NEW=1; else OD_NEW=0; fi
+    exec 4< "$dev"
+    while :; do
+        keys=$(dd bs=1024 count=1 <&4 2>/dev/null | od_events |
+               awk 'NF >= 8 && $5 == 1 && $7 == 1 && ($6 < 320 || $6 > 335) { printf "%s ", $6 }') || break
+        if [ -n "$keys" ]; then
+            log "button press (key $keys) on ${dev##*/}, exiting"
+            touch "$EXIT_FLAG"
+            return
+        fi
+        [ -f "$EXIT_FLAG" ] && return
+    done
+}
+
 watch_input() {
     WATCHERS=""
+    log_devices
     tdev=$(touch_device)
     log "touchscreen: ${tdev:-not found}"
     for dev in /dev/input/event*; do
-        if [ "$dev" = "$tdev" ] && command -v od >/dev/null 2>&1; then
+        if ! command -v od >/dev/null 2>&1; then
+            log "od missing: any tap or button exits"
+            ( dd if="$dev" bs=16 count=1 >/dev/null 2>&1 && touch "$EXIT_FLAG" ) &
+        elif [ "$dev" = "$tdev" ]; then
             read_taps "$dev" &
         else
-            # buttons: the first event exits
-            ( dd if="$dev" bs=16 count=1 >/dev/null 2>&1 && touch "$EXIT_FLAG" ) &
+            watch_keys "$dev" &
         fi
         WATCHERS="$WATCHERS $!"
     done
