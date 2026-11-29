@@ -7,8 +7,26 @@ it switches to NASA's Astronomy Picture of the Day with the time and a quote.
 
 - `generate.py` draws the image (greyscale PNG, 1448×1072 landscape, rotated for the Kindle).
 - `.github/workflows/build.yml` rebuilds it every 15 minutes and publishes it with GitHub Pages.
-- `kindle/` holds the files that go on the Kindle: a "Dashboard" book in the library starts it,
-  and tapping the screen exits back to the normal Kindle.
+- `kindle/` holds the files that go on the Kindle: a "Dashboard" book in the library starts it.
+  Tapping "Today's checklist" opens the checklist page; tapping anywhere else exits back to the
+  normal Kindle.
+
+## Daily checklist
+
+The tasks are in `config.json` under `checklist`: `every_day` (left column) and `days` (right
+column, by weekday). Each task has a `task` and an optional `note` (e.g. a time). With
+`bins_reminder` on, "Put the … bin out" appears the day before a collection.
+
+Next to the dashboard image, the build publishes `<name>-checklist.png` (the page),
+`<name>-<task>-todo.png` / `-done.png` (each row, unticked and ticked) and `<name>.txt`, a map of
+where everything is on screen. The Kindle downloads the pictures only when the map's `version`
+changes (a new day or new tasks), keeps the ticks itself in `dashboard/ticks/<date>`, and draws a
+row's ticked or unticked picture when you tap it, so ticking is instant and needs no internet.
+
+On the checklist page, tap a task to tick or untick it, and tap "Dashboard" or any empty space to
+go back. It goes back on its own after 5 idle minutes. Overnight there's no checklist, and any
+tap exits. Every tap is written to `dashboard/dash.log` with its position; if taps land in the
+wrong place, the `TOUCH_*` settings in `config.sh` correct it.
 
 Settings in `config.json`. Private values are stored as repository secrets:
 

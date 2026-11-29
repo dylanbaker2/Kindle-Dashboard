@@ -11,11 +11,14 @@ Usage:  python generate.py [output.png]
         NOW=2026-11-28T08:15        -> pretend it's a set time
 """
 
+import hashlib
 import json
+import re
 import math
 import os
 import sys
 from datetime import date, datetime, time, timedelta
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -241,6 +244,7 @@ def council_bins(today):
     return sorted((d, n) for n, d in out.items()) or None
 
 
+@lru_cache(maxsize=None)
 def next_bins(today):
     """Next collection per bin: live from the council, else from config.json."""
     try:
@@ -592,7 +596,7 @@ def bin_card(d, today, X0, X1, y):
     return y + ch
 
 
-def calendar_list(d, today, now, X0, X1, y, bottom):
+def calendar_list(d, today, now, X0, X1, y, bottom, show_count=True):
     mono_b = font("JetBrainsMono", "Bold", 24)
     events, err = [], None
     try:
@@ -601,7 +605,7 @@ def calendar_list(d, today, now, X0, X1, y, bottom):
         print("calendar failed:", exc, file=sys.stderr)
         err = "Couldn't load calendar"
     text(d, X0, y + px(40), "COMING UP", font("BigShoulders", "Black", 52), BLACK)
-    if events:
+    if events and show_count:
         n = len(events)
         tracked(d, X1, y + px(40), f"{n} EVENT{'S' if n != 1 else ''} THIS WEEK", font("JetBrainsMono", "Medium", 18), 85, 0.05, "r")
     y += px(52)
@@ -686,7 +690,29 @@ def cards(img, d, today, X0, X1, top, bottom):
         text(d, x0 + pad, top + px(124), "Couldn't load today's fact", body_f, MID)
 
 
-def render_day(now, weather):
+def arrow(d, x0, x1, cy, fill, width):
+    """Horizontal arrow from x0 to x1 (the fonts don't have arrow characters)."""
+    head = px(10) * (1 if x1 > x0 else -1)
+    d.line([x0, cy, x1, cy], fill=fill, width=width)
+    d.line([(x1 - head, cy - abs(head)), (x1, cy), (x1 - head, cy + abs(head))], fill=fill, width=width, joint="curve")
+
+
+def checklist_button(d, X1, y):
+    """Black pill at the right of the COMING UP header; returns its tap area."""
+    f = font("JetBrainsMono", "Bold", 19)
+    label = "TODAY'S CHECKLIST"
+    lw = tracked_width(d, label, f, 0.08 * f.size)
+    bw, bh = lw + px(56) + px(44), px(54)
+    x0, y0 = X1 - bw, y - px(6)
+    d.rounded_rectangle([x0, y0, X1, y0 + bh], radius=bh / 2, fill=BLACK)
+    d.rounded_rectangle([x0 + px(22), y0 + (bh - px(20)) / 2, x0 + px(42), y0 + (bh + px(20)) / 2], radius=px(4), outline=WHITE, width=px(3))
+    tracked(d, x0 + px(56), y0 + bh / 2 + px(7), label, f, WHITE, 0.08)
+    arrow(d, x0 + px(56) + lw + px(10), x0 + px(56) + lw + px(30), y0 + bh / 2, WHITE, px(3))
+    # generous tap area: the whole header row to the right of "COMING UP"
+    return [x0 - px(40), y - px(30), X1 + px(56), y0 + bh + px(16)]
+
+
+def render_day(now, weather, with_button=False):
     today = now.date()
     img = Image.new("L", (W, H), WHITE)
     d = ImageDraw.Draw(img)
@@ -696,10 +722,132 @@ def render_day(now, weather):
     y = bin_card(d, today, X0, X1, px(48)) + px(28)
     card_bottom = H - px(68)
     card_top = card_bottom - px(200)
-    calendar_list(d, today, now, X0, X1, y, card_top - px(24))
+    calendar_list(d, today, now, X0, X1, y, card_top - px(24), show_count=not with_button)
+    button = checklist_button(d, X1, y) if with_button else None
     cards(img, d, today, X0, X1, card_top, card_bottom)
     tracked(d, X1, H - px(36), f"LAST UPDATED {now:%H:%M}", font("JetBrainsMono", "Medium", 15), 119, 0.05, "r")
-    return img
+    return img, button
+
+
+# -------------------------------------------------------------- checklist
+
+def slug(t):
+    return re.sub(r"[^a-z0-9]+", "-", t.lower()).strip("-")[:40] or "task"
+
+
+def checklist_tasks(now):
+    """Today's tasks as two lists: every-day habits, and today's study/chores (+ bins)."""
+    cfg = CONFIG.get("checklist", {})
+    today = now.date()
+    daily = list(cfg.get("every_day", []))
+    extra = list(cfg.get("days", {}).get(now.strftime("%A"), []))
+    if cfg.get("bins_reminder"):
+        bins = next_bins(today)
+        tomorrow = [n for dd, n in bins if dd == today + timedelta(days=1)]
+        if tomorrow:
+            names = " + ".join(n.lower() for n in tomorrow)
+            extra.append({"task": f"Put the {names} out", "note": "Collection tomorrow morning", "id": "bins-out"})
+    seen = set()
+    out = []
+    for col in (daily, extra):
+        rows = []
+        for t in col:
+            i = t.get("id") or slug(t["task"])
+            while i in seen:
+                i += "-2"
+            seen.add(i)
+            rows.append({"id": i, "task": t["task"], "note": t.get("note", "")})
+        out.append(rows)
+    return out
+
+
+def checkbox(d, x, y, size, done):
+    lw = px(5)
+    if done:
+        d.rounded_rectangle([x, y, x + size, y + size], radius=px(12), fill=BLACK)
+        d.line([(x + size * 0.24, y + size * 0.52), (x + size * 0.43, y + size * 0.71), (x + size * 0.77, y + size * 0.3)],
+               fill=WHITE, width=px(8), joint="curve")
+    else:
+        d.rounded_rectangle([x, y, x + size, y + size], radius=px(12), outline=BLACK, width=lw)
+
+
+def draw_task(d, box, t, done):
+    x0, y0, x1, y1 = box
+    d.rectangle(box, fill=WHITE)
+    size = px(64)
+    mid = (y0 + y1) / 2
+    checkbox(d, x0, mid - size / 2, size, done)
+    tx = x0 + size + px(30)
+    maxw = x1 - tx - px(8)
+    tf = fit_size(d, t["task"], "Inter", "SemiBold", 38, maxw, 26)
+    fg, sub = (150, 170) if done else (BLACK, 85)
+    base = mid + (px(2) if t["note"] else px(14))
+    text(d, tx, base, t["task"], tf, fg)
+    if done:
+        tw = d.textlength(t["task"], font=tf)
+        d.line([tx - px(4), base - px(11), tx + tw + px(4), base - px(11)], fill=fg, width=px(4))
+    if t["note"]:
+        nf = font("JetBrainsMono", "Medium", 21)
+        text(d, tx, base + px(36), fit(d, t["note"].upper(), nf, maxw), nf, sub)
+    d.line([x0, y1 - 1, x1, y1 - 1], fill=210, width=px(2))
+
+
+def render_checklist(now, cols, done=frozenset()):
+    """Full-screen checklist. Returns the image, each task's box and the back button's box."""
+    img = Image.new("L", (W, H), WHITE)
+    d = ImageDraw.Draw(img)
+    P = px(56)
+    text(d, P - px(3), px(128), "TODAY'S CHECKLIST", font("BigShoulders", "Black", 100), BLACK)
+    tracked(d, P, px(176), f"{now:%A %-d %B}".upper() + " · TAP A TASK TO TICK IT · RESETS EACH DAY",
+            font("JetBrainsMono", "Medium", 19), 85, 0.1)
+
+    # back button, top right
+    f = font("JetBrainsMono", "Bold", 22)
+    label = "DASHBOARD"
+    lw = tracked_width(d, label, f, 0.08 * f.size)
+    bw, bh = lw + px(64) + px(44), px(84)
+    bx1, by0 = W - P, px(54)
+    d.rounded_rectangle([bx1 - bw, by0, bx1, by0 + bh], radius=bh / 2, fill=BLACK)
+    lx = bx1 - bw + px(32) + px(44)
+    arrow(d, lx - px(16), lx - px(42), by0 + bh / 2, WHITE, px(4))
+    tracked(d, lx, by0 + bh / 2 + px(8), label, f, WHITE, 0.08)
+    back = [bx1 - bw - px(40), 0, W, by0 + bh + px(30)]
+
+    d.rectangle([P, px(204), W - P, px(208)], fill=BLACK)
+
+    gap = px(64)
+    cw = (W - 2 * P - gap) / 2
+    top, bottom = px(232), H - px(40)
+    rows = max(5, max(len(c) for c in cols))
+    rh = (bottom - top - px(44)) / rows
+    boxes = {}
+    heads = ["EVERY DAY", now.strftime("%A").upper() + " ONLY"]
+    for ci, col in enumerate(cols):
+        x0 = P + ci * (cw + gap)
+        x1 = x0 + cw
+        tracked(d, x0, top + px(26), heads[ci], font("JetBrainsMono", "Bold", 20), 68, 0.18)
+        if not col:
+            msg = "Day off. Nothing else today." if now.strftime("%A") == "Saturday" else "Nothing else today."
+            text(d, x0, top + px(44) + rh / 2 + px(12), msg, font("Inter", "Medium", 34), MID)
+        for ri, t in enumerate(col):
+            y0 = top + px(44) + ri * rh
+            box = [round(x0), round(y0), round(x1), round(y0 + rh)]
+            draw_task(d, box, t, t["id"] in done)
+            boxes[t["id"]] = box
+    return img, boxes, back
+
+
+def rot_box(box, rot):
+    """A box drawn in landscape, in the coordinates of the rotated (Kindle) image."""
+    x0, y0, x1, y1 = (round(max(0, box[0])), round(max(0, box[1])), round(min(W, box[2])), round(min(H, box[3])))
+    rot %= 360
+    if rot == 90:      # PIL rotates anticlockwise: (x, y) -> (y, W - x)
+        return [y0, W - x1, y1, W - x0]
+    if rot == 180:
+        return [W - x1, H - y1, W - x0, H - y0]
+    if rot == 270:
+        return [H - y1, x0, H - y0, x1]
+    return [x0, y0, x1, y1]
 
 
 def render_night(now):
@@ -762,25 +910,61 @@ def render(out_path):
     now = datetime.now(TZ)
     if os.environ.get("NOW"):  # previews at a set time, e.g. NOW=2026-11-28T08:15
         now = datetime.fromisoformat(os.environ["NOW"]).replace(tzinfo=TZ)
-    img = None
+    rot = CONFIG["screen"].get("rotate", 0) if not os.environ.get("NO_ROTATE") else 0
+    turn = lambda im: im.rotate(rot, expand=True) if rot else im
+    base = out_path[:-4] if out_path.endswith(".png") else out_path
+
+    img, button = None, None
     if is_night(now):
         try:
             img = render_night(now)
         except Exception as exc:
             print("night picture failed, showing the dashboard:", exc, file=sys.stderr)
+    night = img is not None
     if img is None:
         weather = None
         try:
             weather = get_weather()
         except Exception as exc:
             print("weather failed:", exc, file=sys.stderr)
-        img = render_day(now, weather)
-
-    rot = CONFIG["screen"].get("rotate", 0)
-    if rot and not os.environ.get("NO_ROTATE"):
-        img = img.rotate(rot, expand=True)
-    img.save(out_path, optimize=True)
+        img, button = render_day(now, weather, with_button=bool(CONFIG.get("checklist")))
+    sw, sh = turn(img).size
+    turn(img).save(out_path, optimize=True)
     print("saved", out_path)
+
+    # the checklist page, one picture per task (ticked and not), and a map of where to tap.
+    # The Kindle keeps the ticks itself; these only change when the day or the task list does.
+    lines = [f"date {now:%Y-%m-%d}", f"screen {sw} {sh}"]
+    files = {}
+    if button and not night:
+        cols = checklist_tasks(now)
+        ids = [t["id"] for c in cols for t in c]
+        page, boxes, back = render_checklist(now, cols)
+        ticked, _, _ = render_checklist(now, cols, done=frozenset(ids))
+        page_r, ticked_r = turn(page), turn(ticked)
+        b = rot_box(button, rot)
+        lines.append(f"dash button checklist {b[0]} {b[1]} {b[2] - b[0]} {b[3] - b[1]}")
+        b = rot_box(back, rot)
+        lines.append(f"list back dashboard {b[0]} {b[1]} {b[2] - b[0]} {b[3] - b[1]}")
+        files["checklist.png"] = page_r
+        for i in ids:
+            b = rot_box(boxes[i], rot)
+            lines.append(f"list task {i} {b[0]} {b[1]} {b[2] - b[0]} {b[3] - b[1]}")
+            files[f"{i}-todo.png"] = page_r.crop(b)
+            files[f"{i}-done.png"] = ticked_r.crop(b)
+    data = {}
+    for name, im in files.items():
+        buf = BytesIO()
+        im.save(buf, "PNG", optimize=True)
+        data[name] = buf.getvalue()
+    h = hashlib.sha1("\n".join(lines).encode())
+    for name in sorted(data):
+        h.update(name.encode() + data[name])
+    lines.insert(1, f"version {h.hexdigest()[:12]}")
+    for name, blob in data.items():
+        Path(f"{base}-{name}").write_bytes(blob)
+    Path(f"{base}.txt").write_text("\n".join(lines) + "\n")
+    print("saved", f"{base}.txt", "and", len(data), "checklist pictures")
 
 
 if __name__ == "__main__":

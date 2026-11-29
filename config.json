@@ -32,5 +32,94 @@
   "night": {
     "start": "23:00",
     "end": "07:00"
+  },
+  "checklist": {
+    "every_day": [
+      {
+        "task": "Shower + teeth",
+        "note": "Before you look at your phone"
+      },
+      {
+        "task": "Bed made, window open"
+      },
+      {
+        "task": "Three proper meals"
+      },
+      {
+        "task": "Dishes washed",
+        "note": "Straight after eating"
+      },
+      {
+        "task": "Exercise or time outside"
+      }
+    ],
+    "days": {
+      "Monday": [
+        {
+          "task": "Maths II problem sheet",
+          "note": "Gaps + 19:00–20:30"
+        },
+        {
+          "task": "Check the meal plan"
+        }
+      ],
+      "Tuesday": [
+        {
+          "task": "Structures & Dynamics",
+          "note": "Rewrite notes, redo worked examples"
+        },
+        {
+          "task": "Laundry + towels",
+          "note": "Wash 18:00 · hang 19:00"
+        }
+      ],
+      "Wednesday": [
+        {
+          "task": "Aero & Heat Transfer",
+          "note": "Go over lectures, quiz prep"
+        },
+        {
+          "task": "Badminton or gym"
+        }
+      ],
+      "Thursday": [
+        {
+          "task": "Drone project + C practice"
+        },
+        {
+          "task": "Clean room",
+          "note": "18:30 · sheets every other week"
+        }
+      ],
+      "Friday": [
+        {
+          "task": "Catch-up block",
+          "note": "1 hour max"
+        },
+        {
+          "task": "Fold laundry + house cleaning"
+        }
+      ],
+      "Saturday": [],
+      "Sunday": [
+        {
+          "task": "Food shop",
+          "note": "11:00"
+        },
+        {
+          "task": "Batch cook",
+          "note": "12:00"
+        },
+        {
+          "task": "Weakest topic + placements",
+          "note": "14:00–16:00"
+        },
+        {
+          "task": "Sunday reset",
+          "note": "19:00 · 20 min"
+        }
+      ]
+    },
+    "bins_reminder": true
   }
 }
