@@ -192,6 +192,20 @@ def demo_events(today):
 
 # ------------------------------------------------------------------- bins
 
+def council_post(url, payload, hdr, tries=3):
+    """POST to the council site, retrying: it often times out (504) for a moment."""
+    import time as _time
+    for attempt in range(tries):
+        try:
+            r = requests.post(url, json=payload, headers=hdr, timeout=45)
+            r.raise_for_status()
+            return r
+        except requests.RequestException:
+            if attempt == tries - 1:
+                raise
+            _time.sleep(10 * (attempt + 1))
+
+
 def council_bins(today):
     """Live bin dates from Sheffield City Council's waste services site.
 
@@ -204,8 +218,7 @@ def council_bins(today):
     postcode, _, house = (p.strip() for p in addr.partition("|"))
     api = "https://wasteservices.sheffield.gov.uk/api"
     hdr = {"Content-Type": "application/json", "Origin": "https://wasteservices.sheffield.gov.uk"}
-    r = requests.post(f"{api}/getPropertySearch", json={"councilId": "1", "searchQuery": postcode}, headers=hdr, timeout=30)
-    r.raise_for_status()
+    r = council_post(f"{api}/getPropertySearch", {"councilId": "1", "searchQuery": postcode}, hdr)
     props = r.json().get("data", [])
     if not props:
         raise ValueError("no properties for that postcode")
@@ -224,9 +237,8 @@ def council_bins(today):
             if hit:
                 point = hit["id"]
                 break
-    r = requests.post(f"{api}/getCollectionDays",
-                      json={"pointId": point, "pointType": "PointAddress", "councilId": "1"}, headers=hdr, timeout=30)
-    r.raise_for_status()
+    r = council_post(f"{api}/getCollectionDays",
+                     {"pointId": point, "pointType": "PointAddress", "councilId": "1"}, hdr)
     out = {}
     for svc in r.json().get("activeServices", []):
         name = svc.get("serviceName", "Bin").strip().title()
